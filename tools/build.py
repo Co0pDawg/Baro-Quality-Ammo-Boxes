@@ -5,25 +5,34 @@ current game definition and only this mod's change is applied: a <Quality> block
 adds max condition per quality level, and (optionally) the `weapon` tag so the weapon
 quality talents apply when fabricating. Rerun after every game update.
 
+With --workshop, writes two Workshop packages under --out instead: QualityAmmoBoxes
+(base-game boxes) and QualityAmmoBoxesHH (DLC boxes), named from workshop.json.
+
 Usage: python -I tools/build.py "<Barotrauma install dir>" [--out DIR]
-       [--quality-step F] [--no-weapon-tag] [--no-dlc]
+       [--quality-step F] [--no-weapon-tag] [--no-dlc | --workshop]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import sys
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 MOD_NAME = "Quality Ammo Boxes (Updated)"
 MOD_VERSION = "2.0.0"
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = REPO_DIR / "QualityAmmoBoxes"
+DEFAULT_WORKSHOP_OUT = REPO_DIR / "build" / "workshop"
+WORKSHOP_CONFIG = REPO_DIR / "workshop.json"
+# workshop.json key -> output folder of that Workshop package.
+WORKSHOP_FOLDERS = {"base": "QualityAmmoBoxes", "addon": "QualityAmmoBoxesHH"}
 DEFAULT_QUALITY_STEP = 0.1
 
 # An item is an ammo box if it carries one of these tags. Variants (variantof=...) are
@@ -40,6 +49,14 @@ def literal(text: str) -> Callable[[re.Match[str]], str]:
 
 class BuildError(Exception):
     """Raised when the game data does not fit what the build expects."""
+
+
+class PackageConfig(TypedDict):
+    """One Workshop package's entry in workshop.json."""
+
+    name: str
+    altnames: list[str]
+    steamworkshopid: str
 
 
 @dataclass(frozen=True)
@@ -205,6 +222,61 @@ def write_xml(root: ET.Element, path: Path) -> None:
     path.write_bytes(data.replace(b"\r\n", b"\n") + b"\n")
 
 
+Selected = list[tuple[str, SourceFile, ET.Element]]
+
+
+def apply_all(
+    game_dir: Path, selected: Selected, quality_step: float, weapon_tag: bool
+) -> list[str]:
+    """Apply this mod's change to every selected item and return one line per item."""
+    summary = []
+    for ident, source, el in selected:
+        applied = apply_changes(el, quality_step, weapon_tag, source.dlc_name)
+        src = source.path.relative_to(game_dir).as_posix()
+        summary.append(f"{ident}  {src} -> {source.rel_out}  [{', '.join(applied)}]")
+    return summary
+
+
+def write_package(
+    game_dir: Path,
+    out_dir: Path,
+    selected: Selected,
+    name: str,
+    extra: Sequence[tuple[str, str]] = (),
+) -> int:
+    """Write the changed items and a filelist.xml to `out_dir`; return the file count.
+
+    Replaces `out_dir/Items` and `out_dir/filelist.xml`; nothing else in `out_dir`
+    is touched. `extra` attributes follow the standard ones on <contentpackage>.
+    """
+    by_file: dict[str, list[ET.Element]] = {}
+    for _, source, el in selected:
+        by_file.setdefault(source.rel_out, []).append(el)
+
+    items_dir = out_dir / "Items"
+    if items_dir.exists():
+        shutil.rmtree(items_dir)
+    for rel_out, elements in by_file.items():
+        root = ET.Element("Items")
+        ET.SubElement(root, "Override").extend(elements)
+        write_xml(root, out_dir / rel_out)
+
+    package = ET.Element(
+        "contentpackage",
+        {
+            "name": name,
+            "modversion": MOD_VERSION,
+            "corepackage": "false",
+            "gameversion": game_version(game_dir),
+            **dict(extra),
+        },
+    )
+    for rel_out in by_file:
+        ET.SubElement(package, "Item", {"file": f"%ModDir%/{rel_out}"})
+    write_xml(package, out_dir / "filelist.xml")
+    return len(by_file)
+
+
 def build(
     game_dir: Path,
     out_dir: Path,
@@ -220,39 +292,102 @@ def build(
     selected = find_selected(game_dir, include_dlc)
     if not selected:
         raise BuildError("no ammo boxes found in the game's package lists")
-    by_file: dict[str, list[ET.Element]] = {}
-    summary = []
-    for ident, source, el in selected:
-        applied = apply_changes(el, quality_step, weapon_tag, source.dlc_name)
-        by_file.setdefault(source.rel_out, []).append(el)
-        src = source.path.relative_to(game_dir).as_posix()
-        summary.append(f"{ident}  {src} -> {source.rel_out}  [{', '.join(applied)}]")
-
-    items_dir = out_dir / "Items"
-    if items_dir.exists():
-        shutil.rmtree(items_dir)
-    for rel_out, elements in by_file.items():
-        root = ET.Element("Items")
-        ET.SubElement(root, "Override").extend(elements)
-        write_xml(root, out_dir / rel_out)
-
-    package = ET.Element(
-        "contentpackage",
-        {
-            "name": MOD_NAME,
-            "modversion": MOD_VERSION,
-            "corepackage": "false",
-            "gameversion": game_version(game_dir),
-        },
-    )
-    for rel_out in by_file:
-        ET.SubElement(package, "Item", {"file": f"%ModDir%/{rel_out}"})
-    write_xml(package, out_dir / "filelist.xml")
+    summary = apply_all(game_dir, selected, quality_step, weapon_tag)
+    files = write_package(game_dir, out_dir, selected, MOD_NAME)
     summary.append(
-        f"Wrote {len(selected)} items in {len(by_file)} files to {out_dir} "
+        f"Wrote {len(selected)} items in {files} files to {out_dir} "
         f"({sum(1 for _, s, _ in selected if s.dlc_name is None)} base game, "
         f"{sum(1 for _, s, _ in selected if s.dlc_name is not None)} DLC)"
     )
+    return summary
+
+
+def load_workshop(path: Path) -> dict[str, PackageConfig]:
+    """Read and check workshop.json; return its entry per WORKSHOP_FOLDERS key.
+
+    Raises BuildError if the file is missing, not JSON, or not the expected shape.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise BuildError(f"cannot read {path}: {err}") from err
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as err:
+        raise BuildError(f"{path} is not valid JSON: {err}") from err
+    if not isinstance(data, dict) or set(data) != set(WORKSHOP_FOLDERS):
+        raise BuildError(
+            f"{path} must be an object with keys {sorted(WORKSHOP_FOLDERS)}"
+        )
+    config: dict[str, PackageConfig] = {}
+    for key in WORKSHOP_FOLDERS:
+        entry = data[key]
+        where = f"{path} {key!r}"
+        if not isinstance(entry, dict) or set(entry) != PackageConfig.__required_keys__:
+            raise BuildError(f"{where} must have keys name, altnames, steamworkshopid")
+        name, altnames, wsid = (
+            entry["name"],
+            entry["altnames"],
+            entry["steamworkshopid"],
+        )
+        if not isinstance(name, str) or not name or name != name.strip():
+            raise BuildError(f"{where} name must be a non-empty trimmed string")
+        if not isinstance(altnames, list) or not all(
+            isinstance(a, str) and a and a == a.strip() and "," not in a
+            for a in altnames
+        ):
+            raise BuildError(
+                f"{where} altnames must be a list of trimmed names without commas"
+            )
+        if not isinstance(wsid, str) or not re.fullmatch(r"([1-9][0-9]*)?", wsid):
+            raise BuildError(
+                f"{where} steamworkshopid must be empty or a number not starting with 0"
+            )
+        config[key] = {"name": name, "altnames": altnames, "steamworkshopid": wsid}
+    if config["base"]["name"] == config["addon"]["name"]:
+        raise BuildError(f"{path} gives both packages the same name")
+    return config
+
+
+def build_workshop(
+    game_dir: Path,
+    out_dir: Path,
+    quality_step: float = DEFAULT_QUALITY_STEP,
+    weapon_tag: bool = True,
+    config_path: Path = WORKSHOP_CONFIG,
+) -> list[str]:
+    """Write the base and DLC add-on Workshop packages under `out_dir`.
+
+    Base-game boxes go to `out_dir/QualityAmmoBoxes`, DLC boxes to
+    `out_dir/QualityAmmoBoxesHH`, each named from `config_path`. Returns the summary
+    lines. Raises BuildError on a bad config, unexpected game data, an empty
+    package, or DLC boxes from more than one DLC.
+    """
+    config = load_workshop(config_path)
+    selected = find_selected(game_dir, True)
+    dlc_names = sorted({s.dlc_name for _, s, _ in selected if s.dlc_name is not None})
+    if len(dlc_names) > 1:
+        raise BuildError(f"the add-on takes boxes from one DLC, found {dlc_names}")
+    parts = {
+        "base": [x for x in selected if x[1].dlc_name is None],
+        "addon": [x for x in selected if x[1].dlc_name is not None],
+    }
+    for key, items in parts.items():
+        if not items:
+            raise BuildError(f"no ammo boxes for the {WORKSHOP_FOLDERS[key]} package")
+    summary = apply_all(game_dir, selected, quality_step, weapon_tag)
+    for key, items in parts.items():
+        package = config[key]
+        extra = []
+        if package["altnames"]:
+            extra.append(("altnames", ",".join(package["altnames"])))
+        if package["steamworkshopid"]:
+            extra.append(("steamworkshopid", package["steamworkshopid"]))
+        dest = out_dir / WORKSHOP_FOLDERS[key]
+        files = write_package(game_dir, dest, items, package["name"], extra)
+        summary.append(
+            f"Wrote {len(items)} items in {files} files to {dest} ({package['name']})"
+        )
     return summary
 
 
@@ -265,8 +400,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=DEFAULT_OUT,
-        help="output dir (default: %(default)s)",
+        help=f"output dir (default: {DEFAULT_OUT}, or {DEFAULT_WORKSHOP_OUT} with "
+        "--workshop)",
     )
     parser.add_argument(
         "--quality-step",
@@ -282,15 +417,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-dlc", action="store_true", help="skip DLC ammo boxes (Home & Harbor)"
     )
+    parser.add_argument(
+        "--workshop",
+        action="store_true",
+        help="write the base and Home & Harbor add-on Workshop packages "
+        "(names from workshop.json)",
+    )
     args = parser.parse_args(argv)
     try:
-        lines = build(
-            args.game_dir,
-            args.out,
-            args.quality_step,
-            not args.no_weapon_tag,
-            not args.no_dlc,
-        )
+        if args.workshop:
+            if args.no_dlc:
+                raise BuildError("--no-dlc cannot be used with --workshop")
+            lines = build_workshop(
+                args.game_dir,
+                args.out or DEFAULT_WORKSHOP_OUT,
+                args.quality_step,
+                not args.no_weapon_tag,
+            )
+        else:
+            lines = build(
+                args.game_dir,
+                args.out or DEFAULT_OUT,
+                args.quality_step,
+                not args.no_weapon_tag,
+                not args.no_dlc,
+            )
     except BuildError as err:
         print(f"error: {err}", file=sys.stderr)
         return 1

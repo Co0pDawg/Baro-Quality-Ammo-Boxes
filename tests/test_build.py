@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import build
 import pytest
+
+import build
 import verify
 
 GAME_DIR = Path("D:/Steam Library/steamapps/common/Barotrauma")
@@ -280,3 +283,259 @@ def test_committed_output_matches_installed_game() -> None:
     assert "coilgunammobox_blanks" not in idents
     assert not [i for i in idents if i.endswith("_blueprint")]
     assert len(idents) == 30
+
+
+def read_ws(out: Path, folder: str, rel: str) -> bytes:
+    """Return the bytes of one file in a built Workshop package."""
+    return (out / folder / rel).read_bytes()
+
+
+def edit_ws(out: Path, folder: str, rel: str, old: bytes, new: bytes) -> None:
+    """Replace the single `old` in one Workshop package file with `new`."""
+    path = out / folder / rel
+    data = path.read_bytes()
+    assert data.count(old) == 1, data
+    path.write_bytes(data.replace(old, new))
+
+
+def write_config(path: Path, base_id: str = "", addon_id: str = "") -> Path:
+    """Write a workshop.json like the committed one with the given ids."""
+    data = json.loads(build.WORKSHOP_CONFIG.read_text(encoding="utf-8"))
+    data["base"]["steamworkshopid"] = base_id
+    data["addon"]["steamworkshopid"] = addon_id
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_committed_workshop_config() -> None:
+    """Pin the committed names and altnames; ids are empty until published."""
+    config = build.load_workshop(build.WORKSHOP_CONFIG)
+    assert {key: (c["name"], c["altnames"]) for key, c in config.items()} == {
+        "base": ("Quality Ammo Boxes - H&H Updated", ["Quality Ammo Boxes (Updated)"]),
+        "addon": ("Quality Ammo Boxes H&H - Home & Harbor Boxes", []),
+    }
+    for package in config.values():
+        assert re.fullmatch(r"([1-9][0-9]*)?", package["steamworkshopid"])
+
+
+def test_workshop_split_on_fixture(game: Path, tmp_path: Path) -> None:
+    """Split base-game and DLC boxes into two packages that pass verify."""
+    out = tmp_path / "ws"
+    config = write_config(tmp_path / "workshop.json")
+    build.build_workshop(game, out, config_path=config)
+    first = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    failures, idents = verify.check_workshop(
+        game, out, staleness=False, config_path=config
+    )
+    assert failures == []
+    assert idents == {"base": ["boxa", "boxb"], "addon": ["dlcbox"]}
+    build.build_workshop(game, out, config_path=config)
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == first
+    base = read_ws(out, "QualityAmmoBoxes", "filelist.xml")
+    addon = read_ws(out, "QualityAmmoBoxesHH", "filelist.xml")
+    assert b'name="Quality Ammo Boxes - H&amp;H Updated"' in base
+    assert b'altnames="Quality Ammo Boxes (Updated)"' in base
+    assert b'name="Quality Ammo Boxes H&amp;H - Home &amp; Harbor Boxes"' in addon
+    assert b"altnames" not in addon
+    assert b"&amp;amp;" not in base + addon
+    assert b"steamworkshopid" not in base + addon
+    assert b"Items/FakeDLC/" not in base
+    assert b"Items/Vanilla/" not in addon
+    d_xml = read_ws(out, "QualityAmmoBoxesHH", "Items/FakeDLC/Items/d.xml")
+    assert b'texture="%ModDir:Fake &amp; Co%/Content/d.png"' in d_xml
+
+
+def test_workshop_rejects_no_dlc(
+    game: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Exit 1 with a clear error on --workshop --no-dlc, writing nothing."""
+    out = tmp_path / "ws"
+    args = [str(game), "--workshop", "--no-dlc", "--out", str(out)]
+    assert build.main(args) == 1
+    assert "error: --no-dlc cannot be used with --workshop" in capsys.readouterr().err
+    assert not out.exists()
+    assert verify.main(args) == 1
+
+
+def test_steamworkshopid_written_only_when_set(game: Path, tmp_path: Path) -> None:
+    """Write steamworkshopid for the package that has one, and verify it."""
+    out = tmp_path / "ws"
+    config = write_config(tmp_path / "workshop.json", base_id="123")
+    build.build_workshop(game, out, config_path=config)
+    assert b'steamworkshopid="123"' in read_ws(out, "QualityAmmoBoxes", "filelist.xml")
+    addon = read_ws(out, "QualityAmmoBoxesHH", "filelist.xml")
+    assert b"steamworkshopid" not in addon
+    assert (
+        verify.check_workshop(game, out, staleness=False, config_path=config)[0] == []
+    )
+    other = write_config(tmp_path / "other.json", base_id="124")
+    failures, _ = verify.check_workshop(game, out, staleness=False, config_path=other)
+    assert any(f.startswith("QualityAmmoBoxes: filelist root") for f in failures)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (None, "cannot read"),
+        ("{not json", "not valid JSON"),
+        ('{"base": {}}', "must be an object with keys"),
+        ("[]", "must be an object with keys"),
+        (
+            '{"base": {"name": "a", "altnames": []}, "addon": {}}',
+            "'base' must have keys",
+        ),
+        (
+            '{"base": {"name": 1, "altnames": [], "steamworkshopid": ""},'
+            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            "name must be",
+        ),
+        (
+            '{"base": {"name": "a", "altnames": ["x,y"], "steamworkshopid": ""},'
+            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            "altnames must be",
+        ),
+        (
+            '{"base": {"name": "a", "altnames": [], "steamworkshopid": ""},'
+            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": "12a"}}',
+            "'addon' steamworkshopid must be empty or a number",
+        ),
+        (
+            '{"base": {"name": "a", "altnames": [], "steamworkshopid": "0"},'
+            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            "'base' steamworkshopid must be empty or a number not starting with 0",
+        ),
+        (
+            '{"base": {"name": "a", "altnames": [], "steamworkshopid": "0123"},'
+            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            "'base' steamworkshopid must be empty or a number not starting with 0",
+        ),
+        (
+            '{"base": {"name": "a", "altnames": [], "steamworkshopid": ""},'
+            ' "addon": {"name": "a", "altnames": [], "steamworkshopid": ""}}',
+            "same name",
+        ),
+    ],
+    ids=[
+        "missing",
+        "json",
+        "keys",
+        "array",
+        "entry",
+        "name",
+        "altnames",
+        "id",
+        "zero",
+        "leading-zero",
+        "same",
+    ],
+)
+def test_bad_workshop_config_is_an_error(
+    game: Path, tmp_path: Path, text: str | None, expected: str
+) -> None:
+    """Raise a clear BuildError for a missing or malformed workshop.json."""
+    config = tmp_path / "workshop.json"
+    if text is not None:
+        config.write_text(text, encoding="utf-8")
+    with pytest.raises(build.BuildError, match=re.escape(expected)):
+        build.build_workshop(game, tmp_path / "ws", config_path=config)
+    assert not (tmp_path / "ws").exists()
+
+
+BOXA_FILE = "Items/Vanilla/Items/a.xml"
+DLC_FILE = "Items/FakeDLC/Items/d.xml"
+
+
+@pytest.mark.parametrize(
+    ("folder", "rel", "edits", "expected"),
+    [
+        (
+            "QualityAmmoBoxesHH",
+            DLC_FILE,
+            [
+                (
+                    b'<Item identifier="dlcbox"',
+                    b'<Item identifier="boxa" tags="foo,ammobox,weapon" />'
+                    b'<Item identifier="dlcbox"',
+                )
+            ],
+            "in both packages: ['boxa']",
+        ),
+        (
+            "QualityAmmoBoxesHH",
+            DLC_FILE,
+            [(b"<Item ", b"<!--Item "), (b"</Item>", b"</Item-->")],
+            "QualityAmmoBoxesHH: item set differs: extra [], missing ['dlcbox']",
+        ),
+        (
+            "QualityAmmoBoxes",
+            BOXA_FILE,
+            [(b'texture="Content/a.png"', b'texture="%ModDir:Fake &amp; Co%/a.png"')],
+            "%ModDir: path in the base package",
+        ),
+        (
+            "QualityAmmoBoxesHH",
+            "filelist.xml",
+            [(b"Home &amp; Harbor Boxes", b"Home and Harbor Boxes")],
+            "QualityAmmoBoxesHH: filelist root",
+        ),
+    ],
+    ids=["in-both", "addon-dropped", "base-moddir", "addon-name"],
+)
+def test_verify_workshop_catches_package_edits(
+    game: Path,
+    tmp_path: Path,
+    folder: str,
+    rel: str,
+    edits: list[tuple[bytes, bytes]],
+    expected: str,
+) -> None:
+    """Fail verify on a box in both, a missing box, a base %ModDir:, or a name."""
+    out = tmp_path / "ws"
+    build.build_workshop(game, out)
+    for old, new in edits:
+        edit_ws(out, folder, rel, old, new)
+    failures, _ = verify.check_workshop(game, out, staleness=False)
+    assert any(expected in f for f in failures), failures
+
+
+def test_verify_workshop_catches_dlc_file_in_base(game: Path, tmp_path: Path) -> None:
+    """Fail verify when a DLC item file and its entry move into the base package."""
+    out = tmp_path / "ws"
+    build.build_workshop(game, out)
+    base, addon = out / "QualityAmmoBoxes", out / "QualityAmmoBoxesHH"
+    (base / DLC_FILE).parent.mkdir(parents=True)
+    (addon / DLC_FILE).rename(base / DLC_FILE)
+    entry = f'  <Item file="%ModDir%/{DLC_FILE}" />\n'.encode()
+    edit_ws(out, "QualityAmmoBoxesHH", "filelist.xml", entry, b"")
+    edit_ws(
+        out,
+        "QualityAmmoBoxes",
+        "filelist.xml",
+        b"</contentpackage>",
+        entry + b"</contentpackage>",
+    )
+    failures, _ = verify.check_workshop(game, out, staleness=False)
+    assert (
+        "QualityAmmoBoxes: item set differs: extra ['dlcbox'], missing []" in failures
+    )
+    assert f"QualityAmmoBoxes/{DLC_FILE}: %ModDir: path in the base package" in failures
+    assert not [f for f in failures if "files on disk" in f]
+
+
+@pytest.mark.skipif(not GAME_DIR.is_dir(), reason="Barotrauma is not installed")
+def test_workshop_packages_match_installed_game(tmp_path: Path) -> None:
+    """Build both Workshop packages from the installed game and verify them."""
+    out = tmp_path / "ws"
+    build.build_workshop(GAME_DIR, out)
+    failures, idents = verify.check_workshop(GAME_DIR, out)
+    assert failures == []
+    assert (len(idents["base"]), len(idents["addon"])) == (19, 11)
+    for wanted in ("defensebotammobox", "coilgunharpoonbox", "pulselaserammobox_emp"):
+        assert wanted in idents["base"]
+    for wanted in (
+        "thalescannonammoboxchaining",
+        "swarmtorpedoammobox_advanced",
+        "cuttinglaserammo_basic",
+    ):
+        assert wanted in idents["addon"]
+    assert "coilgunammobox_blanks" not in idents["base"] + idents["addon"]

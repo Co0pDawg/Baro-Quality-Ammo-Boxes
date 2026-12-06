@@ -7,3 +7,6 @@ __pycache__/
 
 # Generated mod output: copies of the game's own item XML (vanilla + DLC). Build it locally.
 QualityAmmoBoxes/
+
+# Workshop packages from `tools/build.py --workshop` (same game XML as above).
+build/

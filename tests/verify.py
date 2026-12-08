@@ -5,25 +5,34 @@ bug in the build's selection or copying cannot also pass this check. Every gener
 item must equal the current game item plus exactly the mod's change, the item set must
 equal the ammo-box tag rule, and a fresh build must reproduce the output byte-for-byte.
 
+With --workshop, checks the two Workshop packages under --out instead: the base package
+holds exactly the base-game boxes and the add-on exactly the DLC boxes, with no box in
+both, and each filelist.xml carries the name, altnames and steamworkshopid that
+workshop.json gives.
+
 Usage: python -I tests/verify.py "<Barotrauma install dir>" [--out DIR]
-       [--quality-step F] [--no-weapon-tag] [--no-dlc]
+       [--quality-step F] [--no-weapon-tag] [--no-dlc | --workshop]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = REPO_DIR / "tools" / "build.py"
 DEFAULT_OUT = REPO_DIR / "QualityAmmoBoxes"
+DEFAULT_WORKSHOP_OUT = REPO_DIR / "build" / "workshop"
+WORKSHOP_CONFIG = REPO_DIR / "workshop.json"
+WORKSHOP_FOLDERS = {"base": "QualityAmmoBoxes", "addon": "QualityAmmoBoxesHH"}
 EXPECTED_NAME = "Quality Ammo Boxes (Updated)"
 EXPECTED_VERSION = "2.0.0"
 AMMO_TAGS = {"ammobox", "thalescannonammo", "defensebotammo"}
@@ -252,7 +261,12 @@ def compare_trees(built: Path, fresh: Path) -> list[str]:
 
 
 def rebuild(
-    game_dir: Path, quality_step: float, weapon_tag: bool, include_dlc: bool, dest: Path
+    game_dir: Path,
+    quality_step: float,
+    weapon_tag: bool,
+    include_dlc: bool,
+    dest: Path,
+    workshop: bool = False,
 ) -> None:
     """Run tools/build.py into `dest` with the given switches."""
     cmd = [sys.executable, "-I", str(BUILD_SCRIPT), str(game_dir), "--out", str(dest)]
@@ -261,28 +275,63 @@ def rebuild(
         cmd.append("--no-weapon-tag")
     if not include_dlc:
         cmd.append("--no-dlc")
+    if workshop:
+        cmd.append("--workshop")
     subprocess.run(cmd, check=True, timeout=300, capture_output=True)
 
 
-def check(
+def stale(
     game_dir: Path,
     out_dir: Path,
-    quality_step: float = 0.1,
-    weapon_tag: bool = True,
-    include_dlc: bool = True,
-    staleness: bool = True,
-) -> tuple[list[str], list[str]]:
-    """Run every check and return (failures, generated identifiers)."""
-    failures: list[str] = []
+    quality_step: float,
+    weapon_tag: bool,
+    include_dlc: bool,
+    workshop: bool,
+) -> list[str]:
+    """Rebuild into a temp folder and return differences from `out_dir`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        fresh = Path(tmp) / "out"
+        try:
+            rebuild(game_dir, quality_step, weapon_tag, include_dlc, fresh, workshop)
+        except subprocess.CalledProcessError as err:
+            stderr = (err.stderr or b"").decode("utf-8", "replace").strip()
+            return [f"staleness rebuild failed: {stderr}"]
+        except subprocess.TimeoutExpired:
+            return ["staleness rebuild timed out"]
+        return compare_trees(out_dir, fresh)
+
+
+def base_meta(game_dir: Path) -> dict[str, str]:
+    """Return the filelist attributes every package shares, from the game."""
     vanilla_xml = ET.parse(game_dir / "Content/ContentPackages/Vanilla.xml").getroot()
-    filelist = ET.parse(out_dir / "filelist.xml").getroot()
-    meta = low(filelist)
-    wanted_meta = {
-        "name": EXPECTED_NAME,
+    return {
         "modversion": EXPECTED_VERSION,
         "corepackage": "false",
         "gameversion": low(vanilla_xml).get("gameversion", ""),
     }
+
+
+def check_package(
+    game_dir: Path,
+    out_dir: Path,
+    wanted_meta: Mapping[str, str],
+    game: Mapping[str, tuple[ET.Element, str | None]],
+    selected: set[str],
+    quality_step: float,
+    weapon_tag: bool,
+) -> tuple[list[str], dict[str, ET.Element]]:
+    """Check one package folder; return (failures, generated items by identifier).
+
+    Checks the filelist (exact attributes, entries == files on disk), LF endings,
+    file structure, and every selected item against the game item plus the mod
+    change. The item set itself is left to the caller.
+    """
+    failures: list[str] = []
+    try:
+        filelist = ET.parse(out_dir / "filelist.xml").getroot()
+    except (OSError, ET.ParseError) as err:
+        return [f"filelist.xml: cannot parse: {err}"], {}
+    meta = low(filelist)
     if filelist.tag.lower() != "contentpackage" or meta != wanted_meta:
         failures.append(f"filelist root {filelist.tag} {meta} != {wanted_meta}")
 
@@ -318,14 +367,6 @@ def check(
                 failures.append(f"{ident}: variant in output")
             built[ident] = el
 
-    game = game_items(game_dir, include_dlc)
-    selected = {i for i, (el, _) in game.items() if is_ammo_box(el)}
-    if set(built) != selected:
-        failures.append(
-            f"item set differs: extra {sorted(set(built) - selected)}, "
-            f"missing {sorted(selected - set(built))}"
-        )
-
     dlc_dirs = {
         low(ET.parse(f).getroot()).get("name", ""): f.parent
         for f in (game_dir / "DLC").glob("*/filelist.xml")
@@ -356,7 +397,14 @@ def check(
                         )
                         if not target.is_file():
                             failures.append(f"{ident}: {value} does not resolve")
+    return failures, built
 
+
+def unlisted_containers(
+    game: Mapping[str, tuple[ET.Element, str | None]], selected: set[str]
+) -> list[str]:
+    """Return a failure per condition-spending item that is not selected or EXCLUDED."""
+    failures = []
     for ident, (el, _) in sorted(game.items()):
         if "variantof" in low(el) or not spends_condition(el):
             continue
@@ -367,20 +415,116 @@ def check(
                 f"{ident}: spends condition like an ammo box but is neither "
                 "selected nor in EXCLUDED"
             )
+    return failures
 
+
+def set_difference(label: str, got: set[str], want: set[str]) -> list[str]:
+    """Return a failure if `got` differs from `want`, naming extra and missing."""
+    if got == want:
+        return []
+    return [
+        f"{label}item set differs: extra {sorted(got - want)}, "
+        f"missing {sorted(want - got)}"
+    ]
+
+
+def check(
+    game_dir: Path,
+    out_dir: Path,
+    quality_step: float = 0.1,
+    weapon_tag: bool = True,
+    include_dlc: bool = True,
+    staleness: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Run every check and return (failures, generated identifiers)."""
+    game = game_items(game_dir, include_dlc)
+    selected = {i for i, (el, _) in game.items() if is_ammo_box(el)}
+    wanted_meta = {"name": EXPECTED_NAME, **base_meta(game_dir)}
+    failures, built = check_package(
+        game_dir, out_dir, wanted_meta, game, selected, quality_step, weapon_tag
+    )
+    failures += set_difference("", set(built), selected)
+    failures += unlisted_containers(game, selected)
     if staleness:
-        with tempfile.TemporaryDirectory() as tmp:
-            fresh = Path(tmp) / "out"
-            try:
-                rebuild(game_dir, quality_step, weapon_tag, include_dlc, fresh)
-            except subprocess.CalledProcessError as err:
-                stderr = (err.stderr or b"").decode("utf-8", "replace").strip()
-                failures.append(f"staleness rebuild failed: {stderr}")
-            except subprocess.TimeoutExpired:
-                failures.append("staleness rebuild timed out")
-            else:
-                failures += compare_trees(out_dir, fresh)
+        failures += stale(
+            game_dir, out_dir, quality_step, weapon_tag, include_dlc, False
+        )
     return failures, sorted(built)
+
+
+def workshop_meta(config_path: Path) -> dict[str, dict[str, str]]:
+    """Return the filelist attributes workshop.json asks for, per package key.
+
+    altnames and steamworkshopid are expected only when non-empty. Raises OSError,
+    ValueError, KeyError or TypeError on an unreadable or malformed config.
+    """
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    wanted: dict[str, dict[str, str]] = {}
+    for key in WORKSHOP_FOLDERS:
+        entry = data[key]
+        meta = {"name": str(entry["name"])}
+        altnames = ",".join(entry["altnames"])
+        if altnames:
+            meta["altnames"] = altnames
+        if entry["steamworkshopid"]:
+            meta["steamworkshopid"] = str(entry["steamworkshopid"])
+        wanted[key] = meta
+    return wanted
+
+
+def check_workshop(
+    game_dir: Path,
+    out_dir: Path,
+    quality_step: float = 0.1,
+    weapon_tag: bool = True,
+    staleness: bool = True,
+    config_path: Path = WORKSHOP_CONFIG,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Check both Workshop packages under `out_dir`.
+
+    Returns (failures, generated identifiers per WORKSHOP_FOLDERS key). The base
+    package must hold exactly the selected base-game boxes and no %ModDir: path, the
+    add-on exactly the selected DLC boxes, and no box may be in both.
+    """
+    try:
+        wanted = workshop_meta(config_path)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        return [f"{config_path}: cannot read workshop config: {err!r}"], {}
+    game = game_items(game_dir, True)
+    selected = {i for i, (el, _) in game.items() if is_ammo_box(el)}
+    want_sets = {
+        "base": {i for i in selected if game[i][1] is None},
+        "addon": {i for i in selected if game[i][1] is not None},
+    }
+    shared = base_meta(game_dir)
+    failures: list[str] = []
+    built: dict[str, set[str]] = {}
+    for key, folder in WORKSHOP_FOLDERS.items():
+        package_dir = out_dir / folder
+        found, items = check_package(
+            game_dir,
+            package_dir,
+            {**wanted[key], **shared},
+            game,
+            selected,
+            quality_step,
+            weapon_tag,
+        )
+        failures += [f"{folder}: {f}" for f in found]
+        built[key] = set(items)
+        failures += set_difference(f"{folder}: ", built[key], want_sets[key])
+    for path in sorted((out_dir / WORKSHOP_FOLDERS["base"]).rglob("*")):
+        if path.is_file() and b"%moddir:" in path.read_bytes().lower():
+            rel = path.relative_to(out_dir).as_posix()
+            failures.append(f"{rel}: %ModDir: path in the base package")
+    both = built["base"] & built["addon"]
+    if both:
+        failures.append(f"in both packages: {sorted(both)}")
+    failures += set_difference("union: ", built["base"] | built["addon"], selected)
+    failures += unlisted_containers(game, selected)
+    if staleness:
+        failures += stale(game_dir, out_dir, quality_step, weapon_tag, True, True)
+    return failures, {key: sorted(idents) for key, idents in built.items()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -389,14 +533,33 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("game_dir", type=Path)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--quality-step", type=float, default=0.1)
     parser.add_argument("--no-weapon-tag", action="store_true")
     parser.add_argument("--no-dlc", action="store_true")
+    parser.add_argument("--workshop", action="store_true")
     args = parser.parse_args(argv)
+    if args.workshop:
+        if args.no_dlc:
+            print("error: --no-dlc cannot be used with --workshop", file=sys.stderr)
+            return 1
+        failures, per_package = check_workshop(
+            args.game_dir,
+            args.out or DEFAULT_WORKSHOP_OUT,
+            args.quality_step,
+            not args.no_weapon_tag,
+        )
+        counts = [f"{WORKSHOP_FOLDERS[k]} {len(v)}" for k, v in per_package.items()]
+        checked = sum(len(v) for v in per_package.values())
+        for failure in failures:
+            print("FAIL", failure)
+        print(
+            f"{checked} items checked ({', '.join(counts)}), {len(failures)} failures"
+        )
+        return 1 if failures else 0
     failures, idents = check(
         args.game_dir,
-        args.out,
+        args.out or DEFAULT_OUT,
         args.quality_step,
         not args.no_weapon_tag,
         not args.no_dlc,

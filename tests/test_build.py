@@ -298,17 +298,27 @@ def edit_ws(out: Path, folder: str, rel: str, old: bytes, new: bytes) -> None:
     path.write_bytes(data.replace(old, new))
 
 
-def write_config(path: Path, base_id: str = "", addon_id: str = "") -> Path:
-    """Write a workshop.json like the committed one with the given ids."""
+def write_config(
+    path: Path,
+    base_id: str = "",
+    addon_id: str = "",
+    base_version: str | None = None,
+    addon_version: str | None = None,
+) -> Path:
+    """Write a workshop.json like the committed one with the given overrides."""
     data = json.loads(build.WORKSHOP_CONFIG.read_text(encoding="utf-8"))
     data["base"]["steamworkshopid"] = base_id
     data["addon"]["steamworkshopid"] = addon_id
+    if base_version is not None:
+        data["base"]["modversion"] = base_version
+    if addon_version is not None:
+        data["addon"]["modversion"] = addon_version
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
 
 
 def test_committed_workshop_config() -> None:
-    """Pin the committed names and altnames; ids are empty until published."""
+    """Pin committed names and altnames; check id and modversion shapes."""
     config = build.load_workshop(build.WORKSHOP_CONFIG)
     assert {key: (c["name"], c["altnames"]) for key, c in config.items()} == {
         "base": ("Quality Ammo Boxes - H&H Updated", ["Quality Ammo Boxes (Updated)"]),
@@ -316,6 +326,27 @@ def test_committed_workshop_config() -> None:
     }
     for package in config.values():
         assert re.fullmatch(r"([1-9][0-9]*)?", package["steamworkshopid"])
+        assert re.fullmatch(
+            r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", package["modversion"]
+        )
+
+
+def test_default_build_uses_mod_version(game: Path, tmp_path: Path) -> None:
+    """Keep MOD_VERSION on the default single-package build and verify it."""
+    out = tmp_path / "out"
+    build.build(game, out)
+    filelist = out / "filelist.xml"
+    root = ET.fromstring(filelist.read_bytes())
+    assert root.attrib["modversion"] == build.MOD_VERSION
+    assert list(root.attrib) == ["name", "modversion", "corepackage", "gameversion"]
+    assert verify.check(game, out)[0] == []
+    filelist.write_bytes(
+        filelist.read_bytes().replace(
+            f'modversion="{build.MOD_VERSION}"'.encode(), b'modversion="9.9.9"'
+        )
+    )
+    failures, _ = verify.check(game, out, staleness=False)
+    assert any(f.startswith("filelist root") for f in failures), failures
 
 
 def test_workshop_split_on_fixture(game: Path, tmp_path: Path) -> None:
@@ -373,6 +404,66 @@ def test_steamworkshopid_written_only_when_set(game: Path, tmp_path: Path) -> No
     assert any(f.startswith("QualityAmmoBoxes: filelist root") for f in failures)
 
 
+def test_workshop_modversion_per_package_and_verified(
+    game: Path, tmp_path: Path
+) -> None:
+    """Write distinct modversions per Workshop package and fail verify on mismatch."""
+    out = tmp_path / "ws"
+    config = write_config(
+        tmp_path / "workshop.json",
+        base_id="123",
+        base_version="3.0.0",
+        addon_version="3.1.2",
+    )
+    build.build_workshop(game, out, config_path=config)
+    base_root = ET.fromstring(read_ws(out, "QualityAmmoBoxes", "filelist.xml"))
+    addon_root = ET.fromstring(read_ws(out, "QualityAmmoBoxesHH", "filelist.xml"))
+    assert base_root.attrib["modversion"] == "3.0.0"
+    assert addon_root.attrib["modversion"] == "3.1.2"
+    assert list(base_root.attrib) == [
+        "name",
+        "modversion",
+        "corepackage",
+        "gameversion",
+        "altnames",
+        "steamworkshopid",
+    ]
+    assert list(addon_root.attrib) == [
+        "name",
+        "modversion",
+        "corepackage",
+        "gameversion",
+    ]
+    assert (
+        verify.check_workshop(game, out, staleness=False, config_path=config)[0] == []
+    )
+    other = write_config(
+        tmp_path / "other.json",
+        base_id="123",
+        base_version="3.0.0",
+        addon_version="3.1.3",
+    )
+    mismatch_cfg, _ = verify.check_workshop(
+        game, out, staleness=False, config_path=other
+    )
+    assert any(
+        f.startswith("QualityAmmoBoxesHH: filelist root") for f in mismatch_cfg
+    ), mismatch_cfg
+    edit_ws(
+        out,
+        "QualityAmmoBoxesHH",
+        "filelist.xml",
+        b'modversion="3.1.2"',
+        b'modversion="2.0.0"',
+    )
+    mismatch_fl, _ = verify.check_workshop(
+        game, out, staleness=False, config_path=config
+    )
+    assert any(
+        f.startswith("QualityAmmoBoxesHH: filelist root") for f in mismatch_fl
+    ), mismatch_fl
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -385,33 +476,87 @@ def test_steamworkshopid_written_only_when_set(game: Path, tmp_path: Path) -> No
             "'base' must have keys",
         ),
         (
-            '{"base": {"name": 1, "altnames": [], "steamworkshopid": ""},'
-            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            '{"base": {"name": "a", "altnames": [], "steamworkshopid": ""},'
+            ' "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'base' must have keys",
+        ),
+        (
+            '{"base": {"name": 1, "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
             "name must be",
         ),
         (
-            '{"base": {"name": "a", "altnames": ["x,y"], "steamworkshopid": ""},'
-            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            '{"base": {"name": "a", "modversion": "2.0", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'base' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": "02.0.1", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'base' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": "2.00.1", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'base' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.x",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'addon' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": "", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'base' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": 200, "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'base' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": null,'
+            ' "altnames": [], "steamworkshopid": ""}}',
+            "'addon' modversion must be",
+        ),
+        (
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": ["x,y"],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
             "altnames must be",
         ),
         (
-            '{"base": {"name": "a", "altnames": [], "steamworkshopid": ""},'
-            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": "12a"}}',
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": "12a"}}',
             "'addon' steamworkshopid must be empty or a number",
         ),
         (
-            '{"base": {"name": "a", "altnames": [], "steamworkshopid": "0"},'
-            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": "0"}, "addon": {"name": "b", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
             "'base' steamworkshopid must be empty or a number not starting with 0",
         ),
         (
-            '{"base": {"name": "a", "altnames": [], "steamworkshopid": "0123"},'
-            ' "addon": {"name": "b", "altnames": [], "steamworkshopid": ""}}',
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": "0123"}, "addon": {"name": "b",'
+            ' "modversion": "2.0.0", "altnames": [], "steamworkshopid": ""}}',
             "'base' steamworkshopid must be empty or a number not starting with 0",
         ),
         (
-            '{"base": {"name": "a", "altnames": [], "steamworkshopid": ""},'
-            ' "addon": {"name": "a", "altnames": [], "steamworkshopid": ""}}',
+            '{"base": {"name": "a", "modversion": "2.0.0", "altnames": [],'
+            ' "steamworkshopid": ""}, "addon": {"name": "a", "modversion": "2.0.0",'
+            ' "altnames": [], "steamworkshopid": ""}}',
             "same name",
         ),
     ],
@@ -421,7 +566,15 @@ def test_steamworkshopid_written_only_when_set(game: Path, tmp_path: Path) -> No
         "keys",
         "array",
         "entry",
+        "missing-modversion",
         "name",
+        "modversion-two-parts",
+        "modversion-leading-zero",
+        "modversion-leading-zero-minor",
+        "modversion-non-digit",
+        "modversion-empty",
+        "modversion-int",
+        "modversion-null",
         "altnames",
         "id",
         "zero",

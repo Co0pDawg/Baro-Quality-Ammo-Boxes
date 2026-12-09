@@ -42,6 +42,9 @@ Files are in `docs/workshop/`. Names and ids per package are in `workshop.json`.
 - **The LocalMods filelist is rewritten.** After a publish the game saves the LocalMods filelist again
   with the new `steamworkshopid`. The rewrite drops XML comments and sets `gameversion` to the running
   game. So copy back only the `steamworkshopid`, never the whole file.
+- **Form edits to Mod version are saved back too.** After a publish the game rewrites the LocalMods
+  filelist (including `modversion` if it was changed in the form), so compare it with `workshop.json`
+  and copy back only the `steamworkshopid` and `modversion`.
 
 ## 1. Publish the base first, as Hidden
 
@@ -55,7 +58,7 @@ Files are in `docs/workshop/`. Names and ids per package are in `workshop.json`.
 | "Preview Image", "Browse..." | `EnglishVanilla.xml:205-206` | `docs/workshop/previews/quality-ammo-boxes.png` |
 | "Title" | `EnglishVanilla.xml:201` | Leave it: `Quality Ammo Boxes - H&H Updated` |
 | "Description" | `EnglishVanilla.xml:202` | Paste all of `docs/workshop/quality-ammo-boxes.bbcode` |
-| "Mod version" | `EnglishVanilla.xml:283` | Check it reads `2.0.0`, the filelist's `modversion` |
+| "Mod version" | `EnglishVanilla.xml:283` | Check it reads the package's `modversion` from `workshop.json` |
 | "Tags" | `EnglishVanilla.xml:203`, `240`, `9471` | "Item", "Weapons" |
 | "Visibility" | `EnglishVanilla.xml:259`, `263` | "Hidden" |
 
@@ -80,8 +83,8 @@ one.
      (`https://steamcommunity.com/sharedfiles/filedetails/?id=<base id>`).
 2. Check nothing is left: `grep -n "TODO\|BASE_PAGE_URL" docs/workshop/*.bbcode` prints nothing.
 3. Publish **Quality Ammo Boxes H&H - Home & Harbor Boxes** as in step 1: its own preview
-   (`quality-ammo-boxes-hh.png`) and description, tags "Item", "Weapons", visibility "Hidden", "Mod version"
-   `2.0.0`.
+   (`quality-ammo-boxes-hh.png`) and description, tags "Item", "Weapons", visibility "Hidden". For "Mod
+   version", check it reads the package's `modversion` from `workshop.json`.
 4. Copy its `steamworkshopid` from `<Barotrauma>/LocalMods/QualityAmmoBoxesHH/filelist.xml` into the add-on
    entry of `workshop.json` (step 2), rebuild, verify, and copy the rebuilt folders to LocalMods again.
    Without the id in `workshop.json`, the next build publishes the add-on as a new item.
@@ -115,8 +118,9 @@ item under "Published" (`EnglishVanilla.xml:284`), "Visibility" "Public" (`Engli
 
 ## Updating later
 
-1. Bump `MOD_VERSION` in `tools/build.py` and the version the verifier pins in `tests/verify.py`, rebuild with
-   `--workshop`, run the verifier, and copy the folders to LocalMods.
+1. Bump the changed package's `modversion` in `workshop.json` (not `MOD_VERSION` in `tools/build.py`, which
+   only versions the single local package), rebuild with `--workshop`, run the verifier, and copy only the
+   package(s) that changed to LocalMods.
 2. "Mods", "Publish" tab, select the item under "Published". Check "Mod version" reads the bumped
    version. Fill in "Change note" (`EnglishVanilla.xml:211`)
    and press "Update" (`EnglishVanilla.xml:314`).

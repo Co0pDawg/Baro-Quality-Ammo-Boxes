@@ -40,6 +40,7 @@ DEFAULT_QUALITY_STEP = 0.1
 SELECT_TAGS = ("ammobox", "thalescannonammo", "defensebotammo")
 WEAPON_TAG = "weapon"
 MODDIR_RE = re.compile(re.escape("%ModDir%"), re.IGNORECASE)
+MODVERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
 
 def literal(text: str) -> Callable[[re.Match[str]], str]:
@@ -55,6 +56,7 @@ class PackageConfig(TypedDict):
     """One Workshop package's entry in workshop.json."""
 
     name: str
+    modversion: str
     altnames: list[str]
     steamworkshopid: str
 
@@ -243,11 +245,13 @@ def write_package(
     selected: Selected,
     name: str,
     extra: Sequence[tuple[str, str]] = (),
+    modversion: str = MOD_VERSION,
 ) -> int:
     """Write the changed items and a filelist.xml to `out_dir`; return the file count.
 
     Replaces `out_dir/Items` and `out_dir/filelist.xml`; nothing else in `out_dir`
-    is touched. `extra` attributes follow the standard ones on <contentpackage>.
+    is touched. `modversion` sets the package's modversion attribute (defaulting to
+    MOD_VERSION), and `extra` attributes follow the standard ones on <contentpackage>.
     """
     by_file: dict[str, list[ET.Element]] = {}
     for _, source, el in selected:
@@ -265,7 +269,7 @@ def write_package(
         "contentpackage",
         {
             "name": name,
-            "modversion": MOD_VERSION,
+            "modversion": modversion,
             "corepackage": "false",
             "gameversion": game_version(game_dir),
             **dict(extra),
@@ -324,14 +328,22 @@ def load_workshop(path: Path) -> dict[str, PackageConfig]:
         entry = data[key]
         where = f"{path} {key!r}"
         if not isinstance(entry, dict) or set(entry) != PackageConfig.__required_keys__:
-            raise BuildError(f"{where} must have keys name, altnames, steamworkshopid")
-        name, altnames, wsid = (
+            raise BuildError(
+                f"{where} must have keys name, modversion, altnames, steamworkshopid"
+            )
+        name, modversion, altnames, wsid = (
             entry["name"],
+            entry["modversion"],
             entry["altnames"],
             entry["steamworkshopid"],
         )
         if not isinstance(name, str) or not name or name != name.strip():
             raise BuildError(f"{where} name must be a non-empty trimmed string")
+        if not isinstance(modversion, str) or not MODVERSION_RE.fullmatch(modversion):
+            raise BuildError(
+                f"{where} modversion must be three dot-separated numbers without "
+                "leading zeros (e.g. 2.0.2)"
+            )
         if not isinstance(altnames, list) or not all(
             isinstance(a, str) and a and a == a.strip() and "," not in a
             for a in altnames
@@ -343,7 +355,12 @@ def load_workshop(path: Path) -> dict[str, PackageConfig]:
             raise BuildError(
                 f"{where} steamworkshopid must be empty or a number not starting with 0"
             )
-        config[key] = {"name": name, "altnames": altnames, "steamworkshopid": wsid}
+        config[key] = {
+            "name": name,
+            "modversion": modversion,
+            "altnames": altnames,
+            "steamworkshopid": wsid,
+        }
     if config["base"]["name"] == config["addon"]["name"]:
         raise BuildError(f"{path} gives both packages the same name")
     return config
@@ -384,7 +401,14 @@ def build_workshop(
         if package["steamworkshopid"]:
             extra.append(("steamworkshopid", package["steamworkshopid"]))
         dest = out_dir / WORKSHOP_FOLDERS[key]
-        files = write_package(game_dir, dest, items, package["name"], extra)
+        files = write_package(
+            game_dir,
+            dest,
+            items,
+            package["name"],
+            extra=extra,
+            modversion=package["modversion"],
+        )
         summary.append(
             f"Wrote {len(items)} items in {files} files to {dest} ({package['name']})"
         )

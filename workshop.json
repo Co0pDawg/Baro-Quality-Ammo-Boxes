@@ -1,11 +1,13 @@
 {
   "base": {
     "name": "Quality Ammo Boxes - H&H Updated",
+    "modversion": "2.0.0",
     "altnames": ["Quality Ammo Boxes (Updated)"],
     "steamworkshopid": "3852991912"
   },
   "addon": {
     "name": "Quality Ammo Boxes H&H - Home & Harbor Boxes",
+    "modversion": "2.0.2",
     "altnames": [],
     "steamworkshopid": "3852992252"
   }

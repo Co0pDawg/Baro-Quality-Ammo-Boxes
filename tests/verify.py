@@ -7,8 +7,8 @@ equal the ammo-box tag rule, and a fresh build must reproduce the output byte-fo
 
 With --workshop, checks the two Workshop packages under --out instead: the base package
 holds exactly the base-game boxes and the add-on exactly the DLC boxes, with no box in
-both, and each filelist.xml carries the name, altnames and steamworkshopid that
-workshop.json gives.
+both, and each filelist.xml carries the name, modversion, altnames and steamworkshopid
+that workshop.json gives.
 
 Usage: python -I tests/verify.py "<Barotrauma install dir>" [--out DIR]
        [--quality-step F] [--no-weapon-tag] [--no-dlc | --workshop]
@@ -54,6 +54,7 @@ EXCLUDED = {
 # (tag, attributes, text, tail, children); text and tail are whitespace-trimmed.
 Canon = tuple[str, tuple[tuple[str, str], ...], str, str, tuple["Canon", ...]]
 MODDIR = re.compile(r"%moddir%", re.IGNORECASE)
+MODVERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
 
 def low(el: ET.Element) -> dict[str, str]:
@@ -305,7 +306,6 @@ def base_meta(game_dir: Path) -> dict[str, str]:
     """Return the filelist attributes every package shares, from the game."""
     vanilla_xml = ET.parse(game_dir / "Content/ContentPackages/Vanilla.xml").getroot()
     return {
-        "modversion": EXPECTED_VERSION,
         "corepackage": "false",
         "gameversion": low(vanilla_xml).get("gameversion", ""),
     }
@@ -439,7 +439,11 @@ def check(
     """Run every check and return (failures, generated identifiers)."""
     game = game_items(game_dir, include_dlc)
     selected = {i for i, (el, _) in game.items() if is_ammo_box(el)}
-    wanted_meta = {"name": EXPECTED_NAME, **base_meta(game_dir)}
+    wanted_meta = {
+        "name": EXPECTED_NAME,
+        "modversion": EXPECTED_VERSION,
+        **base_meta(game_dir),
+    }
     failures, built = check_package(
         game_dir, out_dir, wanted_meta, game, selected, quality_step, weapon_tag
     )
@@ -462,7 +466,10 @@ def workshop_meta(config_path: Path) -> dict[str, dict[str, str]]:
     wanted: dict[str, dict[str, str]] = {}
     for key in WORKSHOP_FOLDERS:
         entry = data[key]
-        meta = {"name": str(entry["name"])}
+        modversion = entry["modversion"]
+        if not isinstance(modversion, str) or not MODVERSION_RE.fullmatch(modversion):
+            raise ValueError(f"{key!r} modversion {modversion!r} is malformed")
+        meta = {"name": str(entry["name"]), "modversion": modversion}
         altnames = ",".join(entry["altnames"])
         if altnames:
             meta["altnames"] = altnames

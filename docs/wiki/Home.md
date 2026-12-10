@@ -63,8 +63,9 @@ followed by a second, for +2. Harder recipes need more skill. Each cell shows
 | 60 | 0% / 0% | 0% / 0% | 22% / 0% | 69% / 20% | 100% / 100% |
 | 65 | 0% / 0% | 0% / 0% | 11% / 0% | 64% / 6% | 100% / 100% |
 
-**A quirk of the game's dice:** even a 0% chance comes up about 1 time in 100. So any craft can give
-+1 by luck, and other figures in the table can be up to one point low.
+**A quirk of the game's dice:** even a 0% chance of +1 comes up about 1 time in 100. So any craft can
+give +1 by luck, and other figures in the table can be up to one point low. A lucky +2 is far rarer,
+because the +1 has to succeed first.
 
 The defense bot box has no skill requirement, so your Weapons skill does not help it. Only talents and
 that 1-in-100 luck raise it.

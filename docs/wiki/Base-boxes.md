@@ -15,7 +15,7 @@ Where a recipe asks for a kind of material, any of these works:
 | advanced tip material | Steel Bar, Titanium |
 | propellant | Magnesium, Phosphorus |
 
-The blank-round coilgun box used by a traitor event is a variant of the normal box, so it gets quality too.
+The blank-round coilgun box used by a traitor event can hold quality too, but it has no recipe and the event hands it out at quality 0.
 
 ## Coilgun and Double Coilgun
 

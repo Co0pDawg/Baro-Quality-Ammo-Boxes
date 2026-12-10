@@ -84,7 +84,7 @@ Which empty box it accepts:
 
 - Thales primers: an empty Thales primer, of any kind.
 - Defense bot rounds: an empty box of defense bot rounds.
-- All other boxes: any other empty ammo box.
+- All other boxes: any empty ammo box, except a Thales primer or defense bot rounds.
 
 ## Side effects of the weapon tag
 

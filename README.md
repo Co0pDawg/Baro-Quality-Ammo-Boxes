@@ -96,8 +96,9 @@ Pass the same switches to `tests/verify.py`.
 The `weapon` tag (on by default, as in the original mod) has side effects in the base game: bots
 on "Find weapon" or "Prepare for boarding" may pick up ammo boxes, and weapon holders in older subs
 accept them. Without it, boxes still gain quality from the crafter's Weapons skill (a chance of +1 from
-skill 50 and of +2 from skill 75, later for harder recipes; see [docs/wiki](docs/wiki/Home.md)); the defense bot box has no skill requirement, so skill does not help it.
-Without the tag, Weapon Artisan and Weaponsmith no longer apply.
+skill 50 and of +2 from skill 75, later for harder recipes; see [docs/wiki](docs/wiki/Home.md)).
+The defense bot box has no skill requirement, so skill does not help it. Without the tag, Weapon
+Artisan and Weaponsmith no longer apply.
 
 ## Workshop
 

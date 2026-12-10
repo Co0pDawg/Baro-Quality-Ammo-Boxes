@@ -7,10 +7,22 @@
 This rebuild contains none of their files. All original design is theirs, and this comes down if
 Azra asks. See [CREDITS.md](CREDITS.md).
 
-A maintained rebuild of Quality Ammo Boxes for current Barotrauma (1.15.34.1, with the Home &
+A maintained rebuild of Quality Ammo Boxes for current Barotrauma (1.15.38.1, with the Home &
 Harbor DLC). Crafted ammo boxes get quality (+10% max condition per quality level), and they count
 as weapons, so the weapon quality talents (Weapon Artisan, Weaponsmith) apply when you fabricate
 them.
+
+## Documentation
+
+Player pages are in [docs/wiki](docs/wiki/Home.md):
+
+- [How it works](docs/wiki/Home.md): the two packages, how to get quality boxes, and side effects.
+- [Base-game boxes](docs/wiki/Base-boxes.md) and [Home & Harbor boxes](docs/wiki/Home-and-Harbor-boxes.md): recipes,
+  materials and unlocks.
+- [Balance](docs/wiki/Balance.md): shots per box at each quality level, compared with vanilla and with the
+  original mod.
+
+## Building
 
 This repo ships no item data. The mod is built from your own game install (see below), so it
 always matches your game version.
@@ -83,9 +95,10 @@ Pass the same switches to `tests/verify.py`.
 
 The `weapon` tag (on by default, as in the original mod) has side effects in the base game: bots
 on "Find weapon" or "Prepare for boarding" may pick up ammo boxes, and weapon holders in older subs
-accept them. Without it, boxes still gain quality from the crafter's Weapons skill (from 50 a chance
-of +1, from 75 a chance of +2); the defense bot box has no skill requirement, so only the talents
-apply to it.
+accept them. Without it, boxes still gain quality from the crafter's Weapons skill (a chance of +1 from
+skill 50 and of +2 from skill 75, later for harder recipes; see [docs/wiki](docs/wiki/Home.md)).
+The defense bot box has no skill requirement, so skill does not help it. Without the tag, Weapon
+Artisan and Weaponsmith no longer apply.
 
 ## Workshop
 

@@ -70,3 +70,5 @@ The code and docs in this repo (`tools/`, `tests/`, this README and `docs/`) are
 item files (and, for the add-on, Home & Harbor's), which belong to their owners and are not covered
 by that license. The two preview PNGs in `docs/workshop/previews/` contain sprites from the game's
 own art, which the MIT license does not cover either; see [CREDITS.md](CREDITS.md).
+
+<sub>🤖 Generated with [Claude Code](https://claude.com/claude-code), built with [Orc-istration](https://github.com/Co0pDawg/Orc-istration) 🧌 in [Orca ADE](https://github.com/stablyai/orca) 🐋</sub>
